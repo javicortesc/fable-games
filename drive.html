@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Conductor Infinito: Horda</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#87b5d9;font-family:monospace}
+  #hud{position:fixed;top:10px;left:10px;color:#fff;font-size:14px;line-height:1.5;
+       text-shadow:0 1px 2px #0008;user-select:none}
+  #hpbar{width:220px;height:16px;background:#0006;border:2px solid #fff;margin:4px 0}
+  #hpfill{height:100%;background:#3fd45f;width:100%;transition:width .15s}
+  #msg{position:fixed;top:30%;width:100%;text-align:center;color:#ffd23f;font-size:34px;
+       font-weight:bold;text-shadow:0 2px 4px #000;pointer-events:none;opacity:0;transition:opacity .4s}
+  #over{position:fixed;inset:0;background:#000a;display:none;flex-direction:column;
+        align-items:center;justify-content:center;color:#fff;text-align:center}
+  #over h1{color:#d63b2f;font-size:48px;margin:0 0 10px}
+  #over div{font-size:18px;line-height:2}
+</style>
+</head>
+<body>
+<div id="hud">
+  <div id="hpbar"><div id="hpfill"></div></div>
+  <span id="stats"></span><br>
+  <span style="opacity:.7">WASD conducir · Espacio freno · Atropella a velocidad para matar</span>
+</div>
+<div id="msg"></div>
+<div id="over"><h1>ELIMINADO</h1><div id="overstats"></div><div>Presiona R para reiniciar</div></div>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js"}}
+</script>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- escena ----------
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87b5d9);
+scene.fog = new THREE.Fog(0x87b5d9, 150, 420);
+const camera = new THREE.PerspectiveCamera(60, innerWidth/innerHeight, 0.1, 1000);
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+document.body.appendChild(renderer.domElement);
+addEventListener('resize', () => {
+  camera.aspect = innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+const sun = new THREE.DirectionalLight(0xfff4e0, 2.2);
+sun.position.set(80, 120, 40);
+sun.castShadow = true;
+sun.shadow.camera.left = sun.shadow.camera.bottom = -120;
+sun.shadow.camera.right = sun.shadow.camera.top = 120;
+sun.shadow.mapSize.set(2048, 2048);
+scene.add(sun, sun.target, new THREE.AmbientLight(0xbfd4e6, 0.9));
+
+// ---------- ruido / terreno ----------
+function hash(ix, iz){
+  let n = ix*374761393 + iz*668265263;
+  n = (n ^ (n >> 13)) * 1274126177;
+  return ((n ^ (n >> 16)) >>> 0) / 4294967295;
+}
+function noise(x, z){
+  const ix = Math.floor(x), iz = Math.floor(z);
+  const fx = x-ix, fz = z-iz;
+  const sx = fx*fx*(3-2*fx), sz = fz*fz*(3-2*fz);
+  const a = hash(ix,iz), b = hash(ix+1,iz), c = hash(ix,iz+1), d = hash(ix+1,iz+1);
+  return a + (b-a)*sx + (c-a)*sz + (a-b-c+d)*sx*sz;
+}
+function terrainHeight(x, z){
+  return noise(x*0.008, z*0.008)*22 + noise(x*0.03, z*0.03)*5 + noise(x*0.1, z*0.1)*0.8;
+}
+
+// ---------- chunks con obstáculos y powerups ----------
+const CHUNK = 80, SEGS = 24, RADIUS = 4;
+const chunks = new Map();
+const powerups = [];   // {mesh, type, pos, key}
+const grassMat = new THREE.MeshLambertMaterial({vertexColors:true});
+const trunkGeo = new THREE.CylinderGeometry(0.25, 0.35, 2.5, 5);
+const leafGeo  = new THREE.ConeGeometry(1.8, 4.5, 6);
+const trunkMat = new THREE.MeshLambertMaterial({color:0x6b4a2f});
+const leafMat  = new THREE.MeshLambertMaterial({color:0x2f7a3a});
+const rockGeo  = new THREE.DodecahedronGeometry(0.9);
+const rockMat  = new THREE.MeshLambertMaterial({color:0x8a8a86});
+const puGeo = new THREE.OctahedronGeometry(0.8);
+const PU = {
+  salud:  {mat: new THREE.MeshLambertMaterial({color:0xff4455, emissive:0x661111}), txt:'+ SALUD'},
+  turbo:  {mat: new THREE.MeshLambertMaterial({color:0xffd23f, emissive:0x665511}), txt:'¡TURBO!'},
+  escudo: {mat: new THREE.MeshLambertMaterial({color:0x44aaff, emissive:0x114466}), txt:'¡ESCUDO!'},
+};
+
+function buildChunk(cx, cz){
+  const group = new THREE.Group();
+  const obstacles = [];
+  const key = cx+','+cz;
+  const geo = new THREE.PlaneGeometry(CHUNK, CHUNK, SEGS, SEGS);
+  geo.rotateX(-Math.PI/2);
+  const pos = geo.attributes.position;
+  const colors = [];
+  const col = new THREE.Color();
+  for(let i=0; i<pos.count; i++){
+    const wx = pos.getX(i) + cx*CHUNK, wz = pos.getZ(i) + cz*CHUNK;
+    const h = terrainHeight(wx, wz);
+    pos.setY(i, h);
+    if(h < 8)       col.setHSL(0.30, 0.45, 0.32 + noise(wx*0.2, wz*0.2)*0.06);
+    else if(h < 16) col.setHSL(0.22, 0.35, 0.36);
+    else            col.setHSL(0.08, 0.10, 0.45);
+    colors.push(col.r, col.g, col.b);
+  }
+  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geo.computeVertexNormals();
+  const ground = new THREE.Mesh(geo, grassMat);
+  ground.position.set(cx*CHUNK, 0, cz*CHUNK);
+  ground.receiveShadow = true;
+  group.add(ground);
+
+  const count = 6 + Math.floor(hash(cx*7, cz*13)*8);
+  for(let i=0; i<count; i++){
+    const r1 = hash(cx*31+i, cz*17), r2 = hash(cx*13, cz*29+i);
+    const wx = (cx + r1 - 0.5)*CHUNK, wz = (cz + r2 - 0.5)*CHUNK;
+    const h = terrainHeight(wx, wz);
+    if(h > 15){
+      const rock = new THREE.Mesh(rockGeo, rockMat);
+      const s = 0.6 + r1*1.5;
+      rock.position.set(wx, h+0.3, wz);
+      rock.scale.setScalar(s);
+      rock.castShadow = true;
+      group.add(rock);
+      obstacles.push({x:wx, z:wz, r:0.9*s});
+    } else {
+      const s = 0.7 + r2*0.8;
+      const trunk = new THREE.Mesh(trunkGeo, trunkMat);
+      trunk.position.set(wx, h+1.25*s, wz);
+      trunk.scale.setScalar(s);
+      const leaves = new THREE.Mesh(leafGeo, leafMat);
+      leaves.position.set(wx, h+(2.5+2)*s, wz);
+      leaves.scale.setScalar(s);
+      leaves.castShadow = true;
+      group.add(trunk, leaves);
+      obstacles.push({x:wx, z:wz, r:0.4*s});
+    }
+  }
+  // powerup: ~40% de los chunks tienen uno
+  const pr = hash(cx*101, cz*97);
+  if(pr < 0.4){
+    const type = ['salud','turbo','escudo'][Math.floor(pr*100)%3];
+    const wx = (cx + hash(cx*3,cz*5) - 0.5)*CHUNK, wz = (cz + hash(cx*5,cz*3) - 0.5)*CHUNK;
+    const m = new THREE.Mesh(puGeo, PU[type].mat);
+    m.position.set(wx, terrainHeight(wx,wz)+1.5, wz);
+    scene.add(m);
+    powerups.push({mesh:m, type, key});
+  }
+  scene.add(group);
+  return {group, obstacles};
+}
+
+function updateChunks(px, pz){
+  const ccx = Math.round(px/CHUNK), ccz = Math.round(pz/CHUNK);
+  for(let dx=-RADIUS; dx<=RADIUS; dx++)
+    for(let dz=-RADIUS; dz<=RADIUS; dz++){
+      const key = (ccx+dx)+','+(ccz+dz);
+      if(!chunks.has(key)) chunks.set(key, buildChunk(ccx+dx, ccz+dz));
+    }
+  for(const [key, c] of chunks){
+    const [x, z] = key.split(',').map(Number);
+    if(Math.abs(x-ccx) > RADIUS+1 || Math.abs(z-ccz) > RADIUS+1){
+      c.group.traverse(o => o.geometry && o.geometry !== trunkGeo && o.geometry !== leafGeo
+                           && o.geometry !== rockGeo && o.geometry.dispose());
+      scene.remove(c.group);
+      chunks.delete(key);
+      for(let i=powerups.length-1; i>=0; i--)
+        if(powerups[i].key === key){ scene.remove(powerups[i].mesh); powerups.splice(i,1); }
+    }
+  }
+}
+
+// empuja p fuera de árboles/rocas cercanas; true si tocó algo
+function collideObstacles(p, r){
+  const ccx = Math.round(p.x/CHUNK), ccz = Math.round(p.z/CHUNK);
+  let hit = false;
+  for(let dx=-1; dx<=1; dx++) for(let dz=-1; dz<=1; dz++){
+    const c = chunks.get((ccx+dx)+','+(ccz+dz));
+    if(!c) continue;
+    for(const o of c.obstacles){
+      const ox = p.x-o.x, oz = p.z-o.z, d = Math.hypot(ox,oz), min = o.r+r;
+      if(d < min && d > 0.001){ p.x = o.x + ox/d*min; p.z = o.z + oz/d*min; hit = true; }
+    }
+  }
+  return hit;
+}
+
+// ---------- autos ----------
+function makeCar(color){
+  const g = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.6, 3.6),
+               new THREE.MeshLambertMaterial({color}));
+  body.position.y = 0.65; body.castShadow = true;
+  const cabin = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.55, 1.7),
+               new THREE.MeshLambertMaterial({color:0x2b2b30}));
+  cabin.position.set(0, 1.2, -0.2); cabin.castShadow = true;
+  g.add(body, cabin);
+  const wheelGeo = new THREE.CylinderGeometry(0.38, 0.38, 0.3, 12);
+  wheelGeo.rotateZ(Math.PI/2);
+  const wheelMat = new THREE.MeshLambertMaterial({color:0x1a1a1a});
+  const wheels = [];
+  for(const [x,z] of [[-0.85,1.2],[0.85,1.2],[-0.85,-1.3],[0.85,-1.3]]){
+    const w = new THREE.Mesh(wheelGeo, wheelMat);
+    w.position.set(x, 0.38, z);
+    g.add(w); wheels.push(w);
+  }
+  return {group:g, wheels};
+}
+const player = makeCar(0xd63b2f);
+const car = player.group;
+scene.add(car);
+const shieldMesh = new THREE.Mesh(new THREE.SphereGeometry(3, 16, 12),
+  new THREE.MeshBasicMaterial({color:0x44aaff, transparent:true, opacity:0.25}));
+shieldMesh.visible = false;
+car.add(shieldMesh);
+
+// orienta un auto al terreno según su rumbo
+function tiltToTerrain(group, p, heading){
+  const ahead  = terrainHeight(p.x - Math.sin(heading)*2, p.z - Math.cos(heading)*2);
+  const behind = terrainHeight(p.x + Math.sin(heading)*2, p.z + Math.cos(heading)*2);
+  const left   = terrainHeight(p.x - Math.cos(heading)*1, p.z + Math.sin(heading)*1);
+  const right  = terrainHeight(p.x + Math.cos(heading)*1, p.z - Math.sin(heading)*1);
+  group.position.copy(p);
+  group.rotation.set(Math.atan2(behind-ahead, 4), heading, Math.atan2(right-left, 2), 'YXZ');
+}
+
+// ---------- zombies ----------
+const zBodyMat = new THREE.MeshLambertMaterial({color:0x4a7d3a});
+const zSkinMat = new THREE.MeshLambertMaterial({color:0x8fae5c});
+const zBodyGeo = new THREE.BoxGeometry(0.6, 0.9, 0.35);
+const zHeadGeo = new THREE.BoxGeometry(0.4, 0.4, 0.4);
+const zArmGeo  = new THREE.BoxGeometry(0.15, 0.15, 0.7);
+const gemGeo = new THREE.OctahedronGeometry(0.35);
+const gemMat = new THREE.MeshLambertMaterial({color:0x55ffaa, emissive:0x116633});
+const zombies = [];   // {mesh, pos, speed, grab}
+const zCars = [];     // {car, wheels, pos, heading, speed, hitT}
+const gems = [];      // {mesh, pos}
+
+function makeZombie(){
+  const g = new THREE.Group();
+  const body = new THREE.Mesh(zBodyGeo, zBodyMat); body.position.y = 1.0;
+  const head = new THREE.Mesh(zHeadGeo, zSkinMat); head.position.y = 1.7;
+  const a1 = new THREE.Mesh(zArmGeo, zSkinMat); a1.position.set(-0.28, 1.25, -0.4);
+  const a2 = new THREE.Mesh(zArmGeo, zSkinMat); a2.position.set(0.28, 1.25, -0.4);
+  body.castShadow = true;
+  g.add(body, head, a1, a2);
+  return g;
+}
+function spawnAround(dist){
+  const a = Math.random()*Math.PI*2;
+  return new THREE.Vector3(pos.x + Math.sin(a)*dist, 0, pos.z + Math.cos(a)*dist);
+}
+function spawnZombie(){
+  const p = spawnAround(55 + Math.random()*35);
+  const mesh = makeZombie();
+  scene.add(mesh);
+  zombies.push({mesh, pos:p, speed: 3 + Math.random()*2 + Math.min(4, t*0.015)});
+}
+function spawnZCar(){
+  const {group, wheels} = makeCar(0x3a4d2f);
+  scene.add(group);
+  const p = spawnAround(90);
+  zCars.push({car:group, wheels, pos:p, heading:0, speed:0, hitT:0});
+}
+function dropGem(p){
+  const m = new THREE.Mesh(gemGeo, gemMat);
+  m.position.set(p.x, terrainHeight(p.x,p.z)+0.8, p.z);
+  scene.add(m);
+  gems.push({mesh:m, pos:p.clone()});
+  if(gems.length > 60){ scene.remove(gems[0].mesh); gems.shift(); } // ponytail: tope duro, sin pooling
+}
+function killZombie(i){
+  scene.remove(zombies[i].mesh);
+  dropGem(zombies[i].pos);
+  zombies.splice(i,1);
+  kills++;
+}
+
+// ---------- estado ----------
+const keys = {};
+addEventListener('keydown', e => { keys[e.code] = true; if(dead && e.code==='KeyR') location.reload(); });
+addEventListener('keyup',   e => keys[e.code] = false);
+
+let speed = 0, heading = 0, t = 0, dead = false;
+let hp = 100, maxHP = 100, kills = 0, xp = 0, level = 1;
+let turboT = 0, shieldT = 0, spawnT = 1, zcarT = 25, msgT = 0;
+const pos = new THREE.Vector3(0, 0, 0);
+const camPos = new THREE.Vector3(0, 8, 12);
+const hpfill = document.getElementById('hpfill');
+const statsEl = document.getElementById('stats');
+const msgEl = document.getElementById('msg');
+const clock = new THREE.Clock();
+
+function showMsg(txt){ msgEl.textContent = txt; msgEl.style.opacity = 1; msgT = 1.5; }
+function damage(n){
+  if(shieldT > 0 || dead) return;
+  hp -= n;
+  if(hp <= 0){
+    hp = 0; dead = true;
+    document.getElementById('overstats').innerHTML =
+      `Sobreviviste ${t.toFixed(0)} s · ${kills} zombies · Nivel ${level}`;
+    document.getElementById('over').style.display = 'flex';
+  }
+}
+
+// ---------- loop ----------
+function animate(){
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const time = performance.now()/1000;
+  if(!dead) t += dt;
+
+  // --- jugador ---
+  if(!dead){
+    const boost = turboT > 0 ? 1.5 : 1;
+    const accel = (keys.KeyW || keys.ArrowUp) ? 28*boost : (keys.KeyS || keys.ArrowDown) ? -14 : 0;
+    speed += accel*dt;
+    speed *= keys.Space ? 0.94 : 0.995;
+    speed = Math.max(-12, Math.min(38*boost, speed));
+    const steer = ((keys.KeyA || keys.ArrowLeft) ? 1 : 0) - ((keys.KeyD || keys.ArrowRight) ? 1 : 0);
+    heading += steer * 1.6 * dt * Math.min(1, Math.abs(speed)/6) * Math.sign(speed || 1);
+    pos.x -= Math.sin(heading) * speed * dt;
+    pos.z -= Math.cos(heading) * speed * dt;
+    if(collideObstacles(pos, 1.4)) speed *= Math.pow(0.001, dt);
+    pos.y = terrainHeight(pos.x, pos.z);
+  }
+  tiltToTerrain(car, pos, heading);
+  for(const w of player.wheels) w.rotation.x -= speed*dt/0.38;
+  turboT = Math.max(0, turboT - dt);
+  shieldT = Math.max(0, shieldT - dt);
+  shieldMesh.visible = shieldT > 0;
+
+  // --- spawns (más presión con el tiempo, estilo vampire survivors) ---
+  if(!dead){
+    spawnT -= dt;
+    const maxZ = Math.min(70, 8 + t*0.6);
+    if(spawnT <= 0 && zombies.length < maxZ){
+      spawnZombie();
+      spawnT = Math.max(0.25, 2.0 - t*0.015);
+    }
+    zcarT -= dt;
+    if(zcarT <= 0 && zCars.length < 1 + Math.floor(t/60)){
+      spawnZCar();
+      zcarT = 18;
+    }
+  }
+
+  // --- zombies a pie ---
+  for(let i=zombies.length-1; i>=0; i--){
+    const z = zombies[i];
+    const dx = pos.x - z.pos.x, dz = pos.z - z.pos.z;
+    const d = Math.hypot(dx, dz);
+    if(d > 160){ scene.remove(z.mesh); zombies.splice(i,1); continue; }
+    if(!dead && d > 0.1){
+      z.pos.x += dx/d * z.speed * dt;
+      z.pos.z += dz/d * z.speed * dt;
+    }
+    collideObstacles(z.pos, 0.3);
+    z.pos.y = terrainHeight(z.pos.x, z.pos.z);
+    z.mesh.position.copy(z.pos);
+    z.mesh.position.y += Math.abs(Math.sin(time*8 + i))*0.15;  // trote
+    z.mesh.rotation.y = Math.atan2(dx, dz);
+    if(!dead && d < 2.4){
+      if(Math.abs(speed) > 8 || shieldT > 0) killZombie(i);   // atropello
+      else damage(18*dt);                                      // te agarran
+    }
+  }
+
+  // --- autos zombie ---
+  for(let i=zCars.length-1; i>=0; i--){
+    const zc = zCars[i];
+    zc.hitT = Math.max(0, zc.hitT - dt);
+    const dx = pos.x - zc.pos.x, dz = pos.z - zc.pos.z;
+    const d = Math.hypot(dx, dz);
+    if(d > 220){ scene.remove(zc.car); zCars.splice(i,1); continue; }
+    // gira hacia el jugador y acelera
+    const want = Math.atan2(-dx, -dz);
+    let diff = want - zc.heading;
+    while(diff > Math.PI) diff -= Math.PI*2;
+    while(diff < -Math.PI) diff += Math.PI*2;
+    zc.heading += Math.max(-1.4*dt, Math.min(1.4*dt, diff));
+    zc.speed += (dead ? -zc.speed : 24)*dt;
+    zc.speed = Math.min(30, zc.speed*0.995);
+    zc.pos.x -= Math.sin(zc.heading) * zc.speed * dt;
+    zc.pos.z -= Math.cos(zc.heading) * zc.speed * dt;
+    if(collideObstacles(zc.pos, 1.4)) zc.speed *= 0.6;
+    zc.pos.y = terrainHeight(zc.pos.x, zc.pos.z);
+    tiltToTerrain(zc.car, zc.pos, zc.heading);
+    for(const w of zc.wheels) w.rotation.x -= zc.speed*dt/0.38;
+    // choque contra el jugador
+    if(!dead && d < 3.4 && zc.hitT <= 0){
+      if(shieldT > 0 || Math.abs(speed) > zc.speed + 6){
+        scene.remove(zc.car); zCars.splice(i,1);
+        kills++; dropGem(zc.pos); dropGem(zc.pos);
+        showMsg('¡AUTO ZOMBIE DESTRUIDO!');
+      } else {
+        damage(22);
+        speed *= -0.4; zc.speed *= -0.4; zc.hitT = 1.2;
+      }
+    }
+  }
+
+  // --- gemas de XP ---
+  for(let i=gems.length-1; i>=0; i--){
+    const g = gems[i];
+    g.mesh.rotation.y = time*3;
+    const d = Math.hypot(pos.x-g.pos.x, pos.z-g.pos.z);
+    if(d < 12){ // imán suave
+      g.pos.lerp(pos, Math.min(1, dt*6/Math.max(d*0.15,0.3)));
+      g.mesh.position.set(g.pos.x, terrainHeight(g.pos.x,g.pos.z)+0.8, g.pos.z);
+    }
+    if(d < 2.5){
+      scene.remove(g.mesh); gems.splice(i,1);
+      xp++;
+      if(xp >= 4 + level*6){
+        xp = 0; level++;
+        maxHP += 20; hp = Math.min(maxHP, hp + 50);
+        showMsg('¡NIVEL ' + level + '!');
+      }
+    }
+  }
+
+  // --- powerups ---
+  for(let i=powerups.length-1; i>=0; i--){
+    const p = powerups[i];
+    p.mesh.rotation.y = time*2;
+    p.mesh.position.y = terrainHeight(p.mesh.position.x, p.mesh.position.z) + 1.5 + Math.sin(time*3)*0.3;
+    if(!dead && Math.hypot(pos.x-p.mesh.position.x, pos.z-p.mesh.position.z) < 3){
+      if(p.type === 'salud') hp = Math.min(maxHP, hp + 40);
+      if(p.type === 'turbo') turboT = 8;
+      if(p.type === 'escudo') shieldT = 8;
+      showMsg(PU[p.type].txt);
+      scene.remove(p.mesh); powerups.splice(i,1);
+    }
+  }
+
+  // --- cámara ---
+  const target = new THREE.Vector3(
+    pos.x + Math.sin(heading)*9, pos.y + 4.5, pos.z + Math.cos(heading)*9);
+  camPos.lerp(target, 1 - Math.pow(0.02, dt));
+  camPos.y = Math.max(camPos.y, terrainHeight(camPos.x, camPos.z) + 1.5);
+  camera.position.copy(camPos);
+  camera.lookAt(pos.x, pos.y + 1.5, pos.z);
+  sun.position.set(pos.x + 80, pos.y + 120, pos.z + 40);
+  sun.target.position.copy(pos);
+  updateChunks(pos.x, pos.z);
+
+  // --- HUD ---
+  if(msgT > 0){ msgT -= dt; if(msgT <= 0) msgEl.style.opacity = 0; }
+  hpfill.style.width = (hp/maxHP*100) + '%';
+  hpfill.style.background = hp/maxHP > 0.4 ? '#3fd45f' : '#d63b2f';
+  statsEl.textContent = `Nv ${level} · XP ${xp}/${4+level*6} · ☠ ${kills} · ${t.toFixed(0)}s · ${Math.abs(speed*3.6).toFixed(0)} km/h`
+    + (turboT > 0 ? ' · TURBO' : '') + (shieldT > 0 ? ' · ESCUDO' : '');
+
+  renderer.render(scene, camera);
+}
+updateChunks(0, 0);
+animate();
+</script>
+</body>
+</html>
